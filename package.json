@@ -53,7 +53,8 @@
         "lint": "oxlint . || true",
         "package": "node esbuild.package.js",
         "lint:check": "oxlint --type-aware --type-check . || true",
-        "format": "prettier --write ."
+        "format": "prettier --write .",
+        "test": "node --test test/*.test.js"
     },
     "description": "Hackolade plugin for YugabyteDB-YSQL",
     "icon_url": "logo.jpg",
