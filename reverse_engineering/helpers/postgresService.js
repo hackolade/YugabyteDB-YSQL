@@ -19,6 +19,7 @@ const {
 	isViewByTableType,
 	isViewByName,
 	removeViewNameSuffix,
+	getViewSelectStatement,
 	generateCreateViewScript,
 	setViewSuffix,
 	prepareViewData,
@@ -42,7 +43,7 @@ module.exports = {
 		db.initializeClient(client, specificLogger);
 		isCurrentSshTunnel = iSshTunnel;
 		logger = specificLogger;
-		version = await this._getServerVersion();
+		version = await this.getServerVersion();
 	},
 
 	async disconnect(sshService) {
@@ -68,9 +69,9 @@ module.exports = {
 
 	async logVersion() {
 		const versionRow = await db.queryTolerant(queryConstants.GET_VERSION, [], true);
-		const version = versionRow?.version || 'Version not retrieved';
+		const serverVersion = versionRow?.version || 'Version not retrieved';
 
-		logger.info(`YugabyteDB version: ${version}`);
+		logger.info(`YugabyteDB version: ${serverVersion}`);
 	},
 
 	async getAllSchemasNames() {
@@ -89,9 +90,9 @@ module.exports = {
 			.map(({ table_name, table_type }) => {
 				if (isViewByTableType(table_type)) {
 					return setViewSuffix(table_name);
-				} else {
-					return table_name;
 				}
+
+				return table_name;
 			});
 	},
 
@@ -111,34 +112,28 @@ module.exports = {
 	},
 
 	async retrieveEntitiesData(schemaName, entitiesNames, recordSamplingSettings, includePartitions = false) {
-		const userDefinedTypes = await this._retrieveUserDefinedTypes(schemaName);
+		const userDefinedTypes = await this.retrieveUserDefinedTypes(schemaName);
 		const schemaOidResult = await db.queryTolerant(queryConstants.GET_NAMESPACE_OID, [schemaName], true);
 		const schemaOid = schemaOidResult?.oid;
 		const partitions = includePartitions ? await db.queryTolerant(queryConstants.GET_PARTITIONS, [schemaOid]) : [];
 
 		const [viewsNames, tablesNames] = _.partition(entitiesNames, isViewByName);
 
-		const allTablesList = tablesNames.flatMap(tableName => [
-			{ tableName },
-			..._.filter(partitions, { parent_name: tableName }).map(({ child_name, is_parent_partitioned }) => ({
-				isParentPartitioned: is_parent_partitioned,
-				tableName: child_name,
-			})),
-		]);
-
-		const tables = await mapPromises(
-			_.uniq(allTablesList),
-			_.bind(
-				this._retrieveSingleTableData,
-				this,
-				recordSamplingSettings,
-				schemaOid,
-				schemaName,
-				userDefinedTypes,
+		const allTablesList = tablesNames.flatMap(tableName =>
+			[{ tableName }].concat(
+				_.filter(partitions, { parent_name: tableName }).map(({ child_name, is_parent_partitioned }) => ({
+					isParentPartitioned: is_parent_partitioned,
+					tableName: child_name,
+				})),
 			),
 		);
 
-		const views = await mapPromises(viewsNames, _.bind(this._retrieveSingleViewData, this, schemaOid, schemaName));
+		const tables = await mapPromises(
+			_.uniq(allTablesList),
+			_.bind(this.retrieveSingleTableData, this, recordSamplingSettings, schemaOid, schemaName, userDefinedTypes),
+		);
+
+		const views = await mapPromises(viewsNames, _.bind(this.retrieveSingleViewData, this, schemaOid, schemaName));
 
 		return { views, tables, modelDefinitions: getJsonSchema(userDefinedTypes) };
 	},
@@ -177,7 +172,7 @@ module.exports = {
 		return { functions: userDefinedFunctions, procedures: userDefinedProcedures };
 	},
 
-	async _retrieveUserDefinedTypes(schemaName) {
+	async retrieveUserDefinedTypes(schemaName) {
 		logger.progress('Get User-Defined Types', schemaName);
 
 		const userDefinedTypes = await db.queryTolerant(queryConstants.GET_USER_DEFINED_TYPES, [schemaName]);
@@ -207,7 +202,7 @@ module.exports = {
 		return getUserDefinedTypes(udtsWithColumns, domainTypesWithConstraints);
 	},
 
-	async _retrieveSingleTableData(recordSamplingSettings, schemaOid, schemaName, userDefinedTypes, { tableName }) {
+	async retrieveSingleTableData(recordSamplingSettings, schemaOid, schemaName, userDefinedTypes, { tableName }) {
 		logger.progress('Get table data', schemaName, tableName);
 
 		const tableLevelData = await db.queryTolerant(
@@ -223,7 +218,7 @@ module.exports = {
 			true,
 		);
 		const partitionResult = await db.queryTolerant(queryConstants.GET_TABLE_PARTITION_DATA, [tableOid], true);
-		const tableColumns = await this._getTableColumns(tableName, schemaName, tableOid);
+		const tableColumns = await this.getTableColumns(tableName, schemaName, tableOid);
 		const descriptionResult = await db.queryTolerant(queryConstants.GET_DESCRIPTION_BY_OID, [tableOid], true);
 		const tableConstraintsResult = await db.queryTolerant(queryConstants.GET_TABLE_CONSTRAINTS, [tableOid]);
 		const tableIndexesResult = await db.queryTolerant(getGetIndexesQuery(version), [tableOid]);
@@ -253,13 +248,14 @@ module.exports = {
 
 		const entityLevel = clearEmptyPropertiesInObject(tableData);
 
-		let targetAttributes = tableColumns.map(mapColumnData(userDefinedTypes));
+		const mapColumn = mapColumnData(userDefinedTypes);
+		let targetAttributes = tableColumns.map(column => mapColumn(column));
 
 		const hasJsonTypes = checkHaveJsonTypes(targetAttributes);
 		let documents = [];
 
 		if (hasJsonTypes) {
-			documents = await this._getDocuments(schemaName, tableName, targetAttributes, recordSamplingSettings);
+			documents = await this.getDocuments(schemaName, tableName, targetAttributes, recordSamplingSettings);
 			targetAttributes = setSubtypeFromSampledJsonValues(targetAttributes, documents);
 		}
 
@@ -274,7 +270,7 @@ module.exports = {
 		};
 	},
 
-	async _getTableColumns(tableName, schemaName, tableOid) {
+	async getTableColumns(tableName, schemaName, tableOid) {
 		logger.progress('Get columns', schemaName, tableName);
 
 		const tableColumns = await db.query(queryConstants.GET_TABLE_COLUMNS, [tableName, schemaName]);
@@ -290,7 +286,7 @@ module.exports = {
 		});
 	},
 
-	async _getDocuments(schemaName, tableName, attributes, recordSamplingSettings) {
+	async getDocuments(schemaName, tableName, attributes, recordSamplingSettings) {
 		logger.progress('Sampling table', schemaName, tableName);
 
 		const fullTableName = `${schemaName}.${tableName}`;
@@ -307,7 +303,7 @@ module.exports = {
 		return await db.queryTolerant(queryConstants.GET_SAMPLED_DATA(fullTableName, jsonColumns), [limit]);
 	},
 
-	async _retrieveSingleViewData(schemaOid, schemaName, viewName) {
+	async retrieveSingleViewData(schemaOid, schemaName, viewName) {
 		logger.progress('Get view data', schemaName, viewName);
 
 		viewName = removeViewNameSuffix(viewName);
@@ -324,8 +320,9 @@ module.exports = {
 		]);
 		const triggers = getTriggers(triggersData, triggersAdditionalData);
 
-		const script = generateCreateViewScript(viewName, viewData, viewDefinitionFallback);
-		const data = prepareViewData(viewData, viewOptions, triggers);
+		const selectStatement = getViewSelectStatement({ viewData, viewDefinitionFallback });
+		const script = generateCreateViewScript(viewName, selectStatement);
+		const data = prepareViewData({ viewData, viewOptions, triggers, selectStatement });
 
 		if (!script) {
 			logger.info('View select statement was not retrieved', { schemaName, viewName });
@@ -347,7 +344,7 @@ module.exports = {
 		};
 	},
 
-	async _getServerVersion() {
+	async getServerVersion() {
 		const result = await db.queryTolerant(queryConstants.GET_VERSION_AS_NUM, [], true);
 		const serverVersionNum = _.toNumber(result?.server_version_num);
 
